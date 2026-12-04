@@ -13,8 +13,8 @@ import mujoco  # noqa: F401  (model build)
 
 from dhca import config as C
 from dhca.control import Robot, SafetyGuard
-from dhca.mobile_decision import (GreedyValuePolicy, NearestPolicy, evaluate_m, expected_times,
-                                  train_q_m)
+from dhca.mobile_decision import (GreedyValuePolicy, NearestPolicy, PlannerPolicy, evaluate_m,
+                                  expected_times, train_q_m)
 from dhca.navigation import GridMap, Navigator
 from dhca.rby1 import build_mobile_model
 
@@ -50,6 +50,7 @@ def main():
         "RL, no masking": evaluate_m(pol_nt, T, temporal=False),
         "Greedy (highest value first)": evaluate_m(GreedyValuePolicy(), T),
         "Nearest station first": evaluate_m(NearestPolicy(), T),
+        "Planner (MPC, expected times)": evaluate_m(PlannerPolicy(T), T, episodes=2000),
     }
     print(f"\ntrained {args.episodes} episodes in {t_mask:.0f}s, {len(pol.q)} states\n")
     print(f"{'policy':<34}{'return':>9}{'delivered value':>17}{'invalid/ep':>12}")

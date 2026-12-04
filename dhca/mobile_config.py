@@ -78,8 +78,13 @@ ARM_WS_MAX = np.array([0.95, 0.60, 1.60])
 
 # --- decision layer (Stage 1) -----------------------------------------------
 TIME_BUDGET = 240.0                # s of shift time per episode
-PICK_TIME = 14.0                   # s, calibrated from physics logs (posture+perception+grasp)
-PLACE_TIME = 9.0                   # s per carried part
+# Stage 1 time model, least-squares fit to 104 measured decisions of the physics batch
+# eval (tools/fit_time_model.py on logs/mobile_bench_v4.jsonl; residual std 4.8 s).
+# Before the fit: PICK 14 s, PLACE 9 s, no travel scale -> DELIVER was 28 % too optimistic.
+TRAVEL_SCALE = 1.17                # measured / map-based leg time
+PICK_TIME = 6.4                    # s at the station (posture, head + wrist perception, grasp)
+PLACE_TIME = 15.1                  # s per carried part (incl. Stage 5 kit insertion)
+TIME_MARGIN = 5.0                  # s: an action must finish this long before the shift ends
 DOCK_OVERHEAD = 6.0                # s per navigation leg (turns, docking)
 TIME_BUCKET = 15.0
 

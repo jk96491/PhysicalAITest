@@ -87,7 +87,7 @@ class MobileRig:
             pl = MotionPlanner(r, ik, g, arm, surface_z=M.TABLE_H, safe_dz=M.SAFE_DZ,
                                min_transit_dz=0.05, seed_fn=self._seeds(side))
             pl.sweep_region = lambda p: self.base_local(p)[0] > M.DOCK_STANDOFF - 0.02
-            pl.via_fn = lambda p, pl=pl: self.edge_via_points(p, pl.safe_z)
+            pl.via_fn = lambda p, pl=pl: self.edge_via_points(p, max(pl.safe_z, p[2]))
             self.guards[side], self.robots[side], self.planners[side] = g, r, pl
             # the RB-Y1 wrist housing sits only ~23 mm above the pad centre: grasp higher
             self.manips[side] = Manipulator(r, pl, arm, grasp_dz=0.012)
@@ -252,9 +252,25 @@ class MobileRig:
             d = self.d
         x, y, yaw = base_pose(self.d, self.ids)
         c = np.array([x + M.AXLE_X * np.cos(yaw), y + M.AXLE_X * np.sin(yaw)])
-        bodies = list(arm.monitored_bodies) + list(arm.finger_bodies)
-        r = max(np.linalg.norm(d.xpos[b][:2] - c) for b in bodies)
+        bodies = set(arm.monitored_bodies) | set(arm.finger_bodies)
+        held = self.holding.get(side, -1)
+        if held >= 0:
+            bodies.add(self.ids.part_bodies[held])
+        # extent of the collision geometry, not just the body origins: a link's capsule
+        # reaches well past its origin (an upper arm that "passed" clipped the island shelf)
+        m = self.m
+        geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] in bodies
+                 and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        r = max(np.linalg.norm(d.geom_xpos[g][:2] - c) + self._planar_extent(g) for g in geoms)
         return r <= M.BASE_RADIUS - margin, r
+
+    def _planar_extent(self, g):
+        """Conservative horizontal half-extent of a geom (bounding radius, capped by its size)."""
+        m = self.m
+        if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
+            return float(m.geom_rbound[g])
+        return float(min(m.geom_rbound[g], np.linalg.norm(m.geom_size[g][:2]) if
+                         m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX else m.geom_rbound[g]))
 
     def to_drive_carry(self, side):
         """Compact carry pose for driving (upright torso), checked against the footprint."""
@@ -570,6 +586,17 @@ class MobileDHCAPipeline:
                 return w
         raise SafetyViolation(f"{side} half of the tote is full")
 
+    def nearest_loc(self):
+        """Stage 1 location when not docked (e.g. after an aborted drive): the nearest of
+        home and the stations' pre-dock points, instead of assuming 'home'."""
+        nav = self.rig.nav
+        x, y, yaw = base_pose(self.d, self.ids)
+        p = np.array([x + M.AXLE_X * np.cos(yaw), y + M.AXLE_X * np.sin(yaw)])
+        pts = {"H": nav.axle_point(M.HOME)}
+        for k in ("A", "B", "P"):
+            pts[k] = nav.predock(self.ids.stations[k])
+        return min(pts, key=lambda k: np.linalg.norm(np.asarray(pts[k]) - p))
+
     # ------------------------------------------------------------------ episode
     def run_episode(self, seed, spec=None, barrier=None, planner=None, instruction=None):
         """Run one shift. Either pass a ready TaskSpec, or a planner + instruction
@@ -623,7 +650,7 @@ class MobileDHCAPipeline:
         done = False
         while not done:
             state.time_left = budget - (self.d.time - t_start)
-            state.loc = rig.nav.docked_at.name if rig.nav.docked_at else "H"
+            state.loc = rig.nav.docked_at.name if rig.nav.docked_at else self.nearest_loc()
             mask = action_mask_m(state, self.times)
             if spec.max_parts is not None and \
                     sum(p.status in (DELIVERED, HELD) for p in state.parts) >= spec.max_parts:

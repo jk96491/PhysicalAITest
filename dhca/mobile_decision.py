@@ -80,7 +80,8 @@ def expected_times(nav=None, travel=None):
                     travel[(a, b)] = 0.0
                     continue
                 L = nav.travel_estimate(pts[a], pts[b])
-                travel[(a, b)] = L / V_NAV + (UNDOCK_T if a != "H" else 0) + (DOCK_T if b != "H" else 0)
+                travel[(a, b)] = M.TRAVEL_SCALE * (L / V_NAV + (UNDOCK_T if a != "H" else 0)
+                                                   + (DOCK_T if b != "H" else 0))
     return {"travel": travel, "pick": M.PICK_TIME, "place": M.PLACE_TIME}
 
 
@@ -99,9 +100,9 @@ def action_mask_m(s: MobileTaskState, T, temporal=True):
     for i, p in enumerate(s.parts):
         ok = p.status == ON_TABLE and p.visible and s.holding[p.side] < 0
         if ok and temporal:
-            ok = time_to_finish_pick(s, i, T) <= s.time_left
+            ok = time_to_finish_pick(s, i, T) <= s.time_left - M.TIME_MARGIN
         m[i] = ok
-    m[s.n] = s.n_held() > 0 and (not temporal or time_to_deliver(s, T) <= s.time_left + 15)
+    m[s.n] = s.n_held() > 0 and (not temporal or time_to_deliver(s, T) <= s.time_left - M.TIME_MARGIN)
     m[s.n + 1] = True
     return m
 
@@ -257,6 +258,75 @@ class NearestPolicy:
         if picks:
             return max(picks, key=lambda i: s.parts[i].value)
         return s.n + 1
+
+
+class PlannerPolicy:
+    """Model-based baseline (MPC): exhaustive search over action sequences on the
+    expected-time model, re-planned at every decision. Expected value of a sequence:
+    each pick succeeds with P_PICK; a part only counts if it is delivered before the
+    shift ends (with the same margin the mask uses)."""
+
+    def __init__(self, T, depth=10, mean_agv_delay=AGV_DELAY_MAX / 2):
+        # expected times incl. the mean AGV wait on legs through the lane (P / H)
+        travel = {k: v + (mean_agv_delay if k[0] != k[1] and ("P" in k or "H" in k) else 0.0)
+                  for k, v in T["travel"].items()}
+        self.T, self.depth = dict(T, travel=travel), depth
+
+    def act(self, s, mask, **_):
+        self.memo = {}
+        best, best_a = -np.inf, s.n + 1
+        for a in np.flatnonzero(mask):
+            v = self._q(s, int(a), self.depth)
+            if v > best + 1e-9:
+                best, best_a = v, int(a)
+        return best_a
+
+    @staticmethod
+    def _copy(s):
+        return MobileTaskState(parts=[PartState(p.value, p.station, p.side, p.status, p.visible)
+                                      for p in s.parts],
+                               holding=dict(s.holding), loc=s.loc, time_left=s.time_left)
+
+    def _v(self, s, depth):
+        """Optimal expected future value from state s (FINISH = 0)."""
+        if depth == 0:
+            return 0.0
+        key = (encode_m(s).rsplit("|", 1)[0], round(s.time_left), depth)
+        if key in self.memo:
+            return self.memo[key]
+        m = action_mask_m(s, self.T)
+        v = 0.0
+        for a in np.flatnonzero(m[:-1]):            # FINISH is the 0 baseline
+            v = max(v, self._q(s, int(a), depth))
+        self.memo[key] = v
+        return v
+
+    def _q(self, s, a, depth):
+        """Expected delivered value of taking `a` in s, then acting optimally."""
+        T = self.T
+        if a == s.n + 1:
+            return 0.0
+        if a < s.n:
+            p = s.parts[a]
+            dt = T["travel"][(s.loc, p.station)] + T["pick"]
+            ok, fail = self._copy(s), self._copy(s)
+            for x in (ok, fail):
+                x.loc, x.time_left = p.station, s.time_left - dt
+            ok.parts[a].status = HELD
+            ok.holding[p.side] = a
+            # a failed pick leaves the part on the table; only time is lost
+            return P_PICK * self._v(ok, depth - 1) + (1 - P_PICK) * self._v(fail, depth - 1)
+        x = self._copy(s)
+        x.time_left -= T["travel"][(s.loc, "P")] + T["place"] * s.n_held()
+        x.loc = "P"
+        gain = 0.0
+        for side in ("right", "left"):
+            i = x.holding[side]
+            if i >= 0:
+                gain += x.parts[i].value
+                x.parts[i].status = DELIVERED
+                x.holding[side] = -1
+        return gain + self._v(x, depth - 1)
 
 
 def train_q_m(T, episodes=300000, seed=0, alpha=0.1, gamma=0.99, temporal=True, log_every=10000):

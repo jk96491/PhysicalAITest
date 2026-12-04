@@ -16,6 +16,8 @@ from .control import (IKSolver, Robot, SafetyGuard, SafetyViolation, arm_collisi
                       quat_from_mat, slerp, top_down_rotation, wrap_pi)
 from .arm import ArmSpec
 
+SWEEP_STEP = 0.02      # rad: max joint motion between two collision checks of a transit
+
 
 @dataclass
 class GraspResult:
@@ -52,6 +54,8 @@ class MotionPlanner:
         # optional: transit goal (world) -> via points (world) outside the sweep region,
         # used to rise first when a direct joint-space transit would dip over the table
         self.via_fn = None
+        # extra transit heights (above safe_z) tried in order when the nominal one is blocked
+        self.transit_dz = (0.0,)
         self.replans = 0
         self.set_surface(surface_z)
 
@@ -91,6 +95,12 @@ class MotionPlanner:
             if not ok:
                 raise SafetyViolation(f"IK failed on line (pos {ep*1e3:.1f} mm, rot {er:.3f} rad)")
             self.guard.check_joints(q, "line waypoint")
+            if self.check_collisions:          # Cartesian lines are swept like transits
+                self.ik.set_q(q)
+                hits = arm_collisions(self.ik.m, self.ik.d, self.arm, self.ignore_bodies)
+                if hits:
+                    nm = mujoco.mj_id2name(self.ik.m, mujoco.mjtObj.mjOBJ_BODY, hits[0][1])
+                    raise SafetyViolation(f"line would collide with '{nm}'")
             qs.append(q.copy())
         self.guard.check_path(qs, "line")
         return qs
@@ -115,6 +125,9 @@ class MotionPlanner:
     def plan_transit(self, q0, q1, samples=25):
         """Joint-space transit, swept for TCP height and for arm collisions."""
         self.guard.check_joints(q1, "transit")
+        # sweep resolution: at most SWEEP_STEP rad of joint motion between checks (a fixed
+        # count of samples let long transits clip thin obstacles between samples)
+        samples = max(samples, int(np.ceil(np.max(np.abs(np.asarray(q1) - q0)) / SWEEP_STEP)) + 1)
         for t in np.linspace(0, 1, samples):
             q = q0 + t * (q1 - q0)
             p, _ = self.fk(self.arm.tcp_site, q)
@@ -176,10 +189,11 @@ class MotionPlanner:
         plan, q = self.plan_lift(self.robot.q_cmd.copy())
         local = self._site_local_offset(site)
         errors = []
-        for ci, yaw in enumerate(yaw_candidates):
+        cands = [(dz, ci, yaw) for dz in self.transit_dz for ci, yaw in enumerate(yaw_candidates)]
+        for dz, ci, yaw in cands:
             R = top_down_rotation(yaw)
             offset = R @ local
-            transit = np.array([target_xy[0] - offset[0], target_xy[1] - offset[1], self.safe_z])
+            transit = np.array([target_xy[0] - offset[0], target_xy[1] - offset[1], self.safe_z + dz])
             goal = np.array([target_xy[0], target_xy[1], final_z]) - offset
             try:
                 self.guard.check_cartesian(transit, "transit goal")
@@ -201,7 +215,7 @@ class MotionPlanner:
                     if extra is not None:
                         more, q_end = extra(q_end, R)
                         segs += more
-                    if ci > 0 or k > 0:
+                    if ci > 0 or k > 0 or dz > 0:
                         self.replans += 1
                     return plan + segs, R
                 except SafetyViolation as e:
