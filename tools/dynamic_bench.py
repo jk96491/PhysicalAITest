@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--p-pick-b", type=float, default=None,
                     help="true pick success at station B (unmodelled by planner / greedy)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--bucket", type=float, default=None, help="Stage 1 time bucket (s) for the tabular RL state")
     args = ap.parse_args()
     if sys.platform == "win32":
         import ctypes
@@ -29,6 +30,10 @@ def main():
 
     from dhca import config as C
     from dhca import dynamic_decision as D
+    from dhca import mobile_config as M
+    if args.bucket:
+        M.TIME_BUCKET = args.bucket
+    print("time bucket", M.TIME_BUCKET)
     from train_mobile import travel_model
     T = travel_model()
     kw = {} if args.p_pick_b is None else {"p_pick": {"A": D.P_PICK, "B": args.p_pick_b}}
