@@ -132,11 +132,24 @@ class AGVController:
 
     def __init__(self, model, ids: MobileIds, rng, enabled=True):
         self.m, self.ids, self.enabled = model, ids, enabled
+        self.dt = model.opt.timestep
+        self.reset(rng)
+
+    @staticmethod
+    def lane_half():
+        """Half-width of the lane corridor in which the robot (footprint centre) counts as
+        'in the lane'. Shared by the AGV's yield rule and the robot's traffic rule."""
+        return M.AGV_HALF[1] + M.BASE_RADIUS + 0.15
+
+    def reset(self, rng):
+        """Start-of-episode state (position drawn from `rng`)."""
         self.dir = 1
         self.pause = 0.0
         self.y = M.AGV_Y[0] + rng.uniform(0, M.AGV_Y[1] - M.AGV_Y[0])
-        self.dt = model.opt.timestep
         self.blocked = False
+        self.blocked_t = 0.0
+        self.escape_t = 0.0
+        self.reversals = 0
 
     def __call__(self, data):
         if not self.enabled:
@@ -149,11 +162,28 @@ class AGVController:
             # robot footprint centre (axle) and the AGV's own protective field
             cx, cy = rx + M.AXLE_X * np.cos(ryaw), ry + M.AXLE_X * np.sin(ryaw)
             ahead = (cy - self.y) * self.dir
-            in_lane = abs(cx - M.AGV_LANE_X) < M.AGV_HALF[1] + M.BASE_RADIUS + 0.15
+            in_lane = abs(cx - M.AGV_LANE_X) < self.lane_half()
             self.blocked = in_lane and -(M.AGV_HALF[0] + 0.3) < ahead < M.AGV_HALF[0] + M.BASE_RADIUS + 0.6
-            if self._touching(data):          # bumper hit: back off a little
+            touching = self._touching(data)
+            if touching:                      # bumper hit: back off a little
                 self.y -= self.dir * 0.3 * self.dt
                 self.blocked = True
+            # deadlock recovery: a parked AGV can sit on the robot's crossing path and inside
+            # its protective field (robot stopped by SSM, AGV waiting for the robot) -> after
+            # yielding for a while the AGV drives away from the robot: it turns around if the
+            # robot is ahead, or simply continues if the robot is behind it
+            self.blocked_t = self.blocked_t + self.dt if self.blocked else 0.0
+            if self.blocked_t > M.AGV_YIELD_REVERSE_S:
+                if ahead > 0:
+                    self.dir *= -1
+                self.blocked_t = 0.0
+                self.reversals += 1
+                self.escape_t = M.AGV_ESCAPE_S
+            if self.escape_t > 0:
+                self.escape_t -= self.dt
+                moving_away = (cy - self.y) * self.dir <= 0      # robot behind w.r.t. travel
+                if moving_away and not touching:
+                    self.blocked = False
             if not self.blocked:
                 self.y += self.dir * M.AGV_SPEED * self.dt
             if self.y > M.AGV_Y[1] or self.y < M.AGV_Y[0]:
@@ -202,6 +232,15 @@ class Navigator:
         self.stage_cb = None
         self.agv = None                 # AGVController, for lane-crossing traffic control
         self._waiting = False
+
+    def reset(self):
+        """Start-of-episode state."""
+        self.docked_at = None
+        self.stats = NavStats()
+        self.mute_static = False
+        self._stopped = False
+        self._waiting = False
+        self.lidar_min = np.inf
 
     # ------------------------------------------------------------- pose
     def pose(self):
@@ -286,9 +325,14 @@ class Navigator:
         """Traffic rule: enter the AGV lane only when the AGV is well away."""
         if self.agv is None or not self.agv.enabled:
             return True
-        half = M.AGV_HALF[1] + M.BASE_RADIUS + 0.10
-        in_now = abs(p_now[0] - M.AGV_LANE_X) < half
-        in_next = abs(p_next[0] - M.AGV_LANE_X) < half
+        # Same test as the AGV's own yield check (footprint centre at the axle, same margin):
+        # whenever the AGV considers the robot to be in its lane and stops for it, the robot
+        # must consider itself in the lane and keep going, otherwise both wait forever.
+        _, _, yaw = self.pose()
+        axle = M.AXLE_X * np.array([np.cos(yaw), np.sin(yaw)])
+        half = AGVController.lane_half()
+        in_now = abs(p_now[0] + axle[0] - M.AGV_LANE_X) < half
+        in_next = abs(p_next[0] + axle[0] - M.AGV_LANE_X) < half
         if in_now or not in_next:
             return True
         dy = self.agv.y - p_next[1]

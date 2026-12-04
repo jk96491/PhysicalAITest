@@ -28,7 +28,9 @@ class PoseEstimate:
 
 class Camera:
     def __init__(self, model: mujoco.MjModel, cam_name: str, res: tuple[int, int],
-                 depth_noise: float, rng: np.random.Generator, extrinsic_err: dict | None = None):
+                 depth_noise: float, rng: np.random.Generator, extrinsic_err: dict | None = None,
+                 cal_rng: np.random.Generator | None = None):
+        """rng: per-frame depth noise. cal_rng: the one-off mounting error (default: rng)."""
         self.m = model
         self.cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
         self.name = cam_name
@@ -41,8 +43,9 @@ class Camera:
         # Calibration error: the software's belief of the camera pose differs from the
         # true mount by a small, fixed offset (sampled once, like a real installation).
         err = extrinsic_err or dict(pos_std=0.0, rot_std_deg=0.0)
-        self.dp = rng.normal(0.0, err["pos_std"], 3)
-        rv = np.deg2rad(rng.normal(0.0, err["rot_std_deg"], 3))
+        cal = cal_rng if cal_rng is not None else rng
+        self.dp = cal.normal(0.0, err["pos_std"], 3)
+        rv = np.deg2rad(cal.normal(0.0, err["rot_std_deg"], 3))
         q = np.zeros(4)
         mujoco.mju_axisAngle2Quat(q, rv / (np.linalg.norm(rv) + 1e-12), np.linalg.norm(rv))
         Rerr = np.zeros(9)

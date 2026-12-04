@@ -49,6 +49,9 @@ class MotionPlanner:
         self.sweep_region = None
         self.ignore_bodies = set()       # e.g. the part currently held
         self.loaded = False              # slower joint transits while carrying a part
+        # optional: transit goal (world) -> via points (world) outside the sweep region,
+        # used to rise first when a direct joint-space transit would dip over the table
+        self.via_fn = None
         self.replans = 0
         self.set_surface(surface_z)
 
@@ -141,6 +144,27 @@ class MotionPlanner:
             return [], q0
         return [seg], seg[1][-1]
 
+    def _detour(self, q, q_t, R, goal_p):
+        """Two-leg transit when the direct one fails: via the ready pose, then via
+        points from `via_fn` (rise outside the table first, then move over it high)."""
+        try:
+            return [self.plan_transit(q, self.arm.home_q), self.plan_transit(self.arm.home_q, q_t)]
+        except SafetyViolation as e:
+            err = e
+        for p in (self.via_fn(goal_p) if self.via_fn else []):
+            try:
+                self.guard.check_cartesian(p, "via point")
+                sols = self.ik_multi_seed(self.arm.tcp_site, p, R, q)
+            except SafetyViolation as e:
+                err = e
+                continue
+            for q_v in sols:
+                try:
+                    return [self.plan_transit(q, q_v), self.plan_transit(q_v, q_t)]
+                except SafetyViolation as e:
+                    err = e
+        raise err
+
     def plan_approach(self, site, target_xy, yaw_candidates, final_z, extra=None):
         """Plan lift -> transit -> descend so `site` ends at (target_xy, final_z).
 
@@ -168,9 +192,7 @@ class MotionPlanner:
                     try:
                         segs = [self.plan_transit(q, q_t)]
                     except SafetyViolation:
-                        # big reconfiguration: go through the ready pose instead
-                        segs = [self.plan_transit(q, self.arm.home_q),
-                                self.plan_transit(self.arm.home_q, q_t)]
+                        segs = self._detour(q, q_t, R, transit)
                     q_end = q_t
                     if abs(goal[2] - transit[2]) > 1e-3:
                         seg = self.plan_line(tcp, goal, R, q_t)

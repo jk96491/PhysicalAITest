@@ -68,6 +68,8 @@ AGV_LANE_X = -0.40
 AGV_Y = (-2.3, 2.3)
 AGV_SPEED = 0.45
 AGV_PAUSE = 2.0
+AGV_YIELD_REVERSE_S = 3.0          # yielding this long -> drive away from the robot (deadlock recovery)
+AGV_ESCAPE_S = 4.0                 # how long the AGV keeps driving away before yielding again
 AGV_HALF = np.array([0.55, 0.38, 0.17])    # long axis along its travel (y)
 
 # --- arm workspace in the base frame (xy) -----------------------------------

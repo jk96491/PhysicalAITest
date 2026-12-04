@@ -69,9 +69,11 @@ class MobileRig:
     """All low-level machinery of the RB-Y1: arms, cameras, navigation."""
 
     def __init__(self, model, data, ids, viewer=None, realtime=False, frame_hook=None,
-                 rng=None, log=print, agv=True):
+                 rng=None, log=print, agv=True, install_seed=0):
         self.m, self.d, self.ids = model, data, ids
         self.rng = rng or np.random.default_rng(0)
+        # camera mounting errors belong to the robot installation, not to an episode
+        install = np.random.default_rng(install_seed)
         self.log = log
         frame = lambda: base_frame(data, ids)  # noqa: E731
         self.guards, self.robots, self.planners, self.manips, self.wrist = {}, {}, {}, {}, {}
@@ -85,15 +87,17 @@ class MobileRig:
             pl = MotionPlanner(r, ik, g, arm, surface_z=M.TABLE_H, safe_dz=M.SAFE_DZ,
                                min_transit_dz=0.05, seed_fn=self._seeds(side))
             pl.sweep_region = lambda p: self.base_local(p)[0] > M.DOCK_STANDOFF - 0.02
+            pl.via_fn = lambda p, pl=pl: self.edge_via_points(p, pl.safe_z)
             self.guards[side], self.robots[side], self.planners[side] = g, r, pl
             # the RB-Y1 wrist housing sits only ~23 mm above the pad centre: grasp higher
             self.manips[side] = Manipulator(r, pl, arm, grasp_dz=0.012)
             self.wrist[side] = PoseEstimator(Camera(model, arm.cam_name, (320, 240),
                                                     C.WRIST_DEPTH_NOISE, self.rng,
-                                                    C.WRIST_EXTRINSIC_ERR))
+                                                    C.WRIST_EXTRINSIC_ERR, cal_rng=install))
         self.sim = primary
         self.head = PoseEstimator(Camera(model, "head_cam", (320, 240), 0.003, self.rng,
-                                         dict(pos_std=0.005, rot_std_deg=0.4)), min_pixels=8)
+                                         dict(pos_std=0.005, rot_std_deg=0.4), cal_rng=install),
+                                  min_pixels=8)
         self.agv = AGVController(model, ids, self.rng, enabled=agv)
         primary.step_hooks.append(self.agv)
         self.grid = GridMap(ids.obstacles)
@@ -293,6 +297,19 @@ class MobileRig:
     def base_local(self, p):
         o, R = base_frame(self.d, self.ids)
         return R.T @ (np.asarray(p) - o)
+
+    def edge_via_points(self, p, safe_z):
+        """Points just in front of the table edge (outside the sweep region) at the
+        target's lateral offset, at transit height and a bit above."""
+        o, R = base_frame(self.d, self.ids)
+        y = self.base_local(p)[1]
+        out = []
+        for x, dz in ((M.DOCK_STANDOFF - 0.06, 0.0), (M.DOCK_STANDOFF - 0.06, 0.08),
+                      (M.DOCK_STANDOFF - 0.10, 0.08)):
+            w = o + R @ np.array([x, y, 0.0])
+            w[2] = safe_z + dz
+            out.append(w)
+        return out
 
 
 class MobileDHCAPipeline:
@@ -560,6 +577,13 @@ class MobileDHCAPipeline:
         wall0 = time.time()
         rng = np.random.default_rng(seed)
         parts = randomize_mobile(self.m, self.d, self.ids, rng)
+        # per-episode state: an episode depends only on its seed, not on earlier episodes
+        # (same noise stream and AGV start as a freshly built pipeline with this seed)
+        self.rig.rng.bit_generator.state = np.random.default_rng(seed).bit_generator.state
+        self.rig.agv.reset(self.rig.rng)
+        self.rig.nav.reset()
+        self.rig.work_carry_q = {}
+        self.rig.active_arm = "right"
         extra = [place_barrier(self.d, self.ids, barrier)] if barrier else []
         self.rig.grid = GridMap(self.ids.obstacles + extra)     # barriers are added to the map
         self.rig.nav.grid = self.rig.grid
