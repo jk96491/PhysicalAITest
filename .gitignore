@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.env
+
+# External assets (fetched by setup.ps1 from google-deepmind/mujoco_menagerie)
+assets/mujoco_menagerie/
+
+# Run outputs
+logs/
+media/*.mp4
+!media/dhca_demo.mp4
+
+# Hugging Face / misc caches
+.cache/
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

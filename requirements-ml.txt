@@ -1,0 +1,7 @@
+# Optional: needed for train_insertion.py / run_insertion.py (BC policy) and the VLM task planner (dhca/vlm_planner.py)
+# For CUDA builds of torch see https://pytorch.org/get-started/locally/
+torch>=2.6
+torchvision>=0.21
+transformers>=4.49
+accelerate>=1.0
+qwen-vl-utils>=0.0.10
