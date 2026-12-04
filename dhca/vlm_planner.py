@@ -11,7 +11,8 @@ used and the fallback is recorded in the spec.
 import re
 import time
 
-from .task_spec import DEFAULT_PRIORITY, RulePlanner, TaskSpec, extract_json, validate
+from .task_spec import (DEFAULT_PRIORITY, RulePlanner, TaskSpec, cleared_stations, colours_mentioned,
+                        extract_json, first_priority, parse_count, text_exclusions, validate)
 
 MODEL_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
 
@@ -40,6 +41,9 @@ INTENT = (
 
 BARRIER_Q = ("This is a crop of a factory camera around one workstation. Is there a red-and-white "
              "striped maintenance barrier or orange traffic cones in this image? Answer yes or no.")
+
+# P(yes) on rendered crops: barrier 0.44-0.65, no barrier 0.17-0.20 (seeds 0-5, both stations)
+BARRIER_THRESHOLD = 0.32
 
 NUMBER_WORDS = ("1", "2", "3", "4", "한 ", "두 ", "세 ", "네 ", "하나", "둘", "셋", "넷",
                 "one", "two", "three", "four")
@@ -98,10 +102,12 @@ class VLMPlanner:
             return spec
         # --- vision: per-station yes/no
         seen, vision_ok = [], True
+        self.barrier_p = {}
         try:
             for st, crop in (crops or {}).items():
-                ans = self._ask(BARRIER_Q, crop, system=None, max_new_tokens=4).strip().lower()
-                if ans.startswith("yes"):
+                p = self._yes_prob(BARRIER_Q, crop)
+                self.barrier_p[st] = round(p, 3)
+                if p >= BARRIER_THRESHOLD:
                     seen.append(st)
         except Exception as e:  # noqa: BLE001
             vision_ok = False
@@ -110,11 +116,32 @@ class VLMPlanner:
         # --- language: intent with evidence checks
         source = "vlm"
         try:
-            raw = extract_json(self._ask(instruction, None, system=INTENT))
+            raw = extract_json(self._ask(instruction, None, system=INTENT)) if instruction.strip() else {}
             text = instruction.upper()
-            raw["exclude"] = [x for x in (raw.get("exclude") or [])
-                              if re.search(rf"(?<![A-Z]){str(x).strip().upper()[-1:]}(?![A-Z])", text)]
-            if not any(w in instruction.lower() for w in NUMBER_WORDS):
+            vlm_ex = [str(x).strip().upper()[-1:] for x in (raw.get("exclude") or [])]
+            vlm_ex = [x for x in vlm_ex if re.search(rf"(?<![A-Z]){x}(?![A-Z])", text)]
+            # evidence: union with blocking clauses, minus stations the operator says are clear again
+            cleared = cleared_stations(instruction)
+            raw["exclude"] = [x for x in dict.fromkeys(vlm_ex + text_exclusions(instruction))
+                              if x not in cleared]
+            # priority: only a colour the instruction names can be promoted; the rest keep the default order
+            cols = colours_mentioned(instruction)
+            pr = raw.get("priority") if isinstance(raw.get("priority"), dict) else {}
+            if cols:
+                def score(c):
+                    try:
+                        return float(pr.get(c, 0))
+                    except (TypeError, ValueError):
+                        return 0.0
+                top = max(cols, key=lambda c: (score(c), -cols.index(c)))
+                raw["priority"] = first_priority(top)
+            else:
+                raw["priority"] = dict(DEFAULT_PRIORITY)
+            # count: deterministic parse wins; a VLM number needs a number word in the text
+            n = parse_count(instruction)
+            if n is not None:
+                raw["max_parts"] = n
+            elif not any(w in instruction.lower() for w in NUMBER_WORDS):
                 raw["max_parts"] = None
         except Exception as e:  # noqa: BLE001
             self.log(f"VLM intent parsing failed ({e}); rules for the language part")
@@ -129,6 +156,22 @@ class VLMPlanner:
         if len(spec.exclude) >= 2:
             spec.issues.append("every infeed station excluded: operator must confirm")
         return spec
+
+    def _yes_prob(self, question, image):
+        """P(yes) / (P(yes) + P(no)) of the first answer token (more stable than greedy text)."""
+        import torch
+        tok = self.processor.tokenizer
+        yes = [tok.encode(w, add_special_tokens=False)[0] for w in ("yes", "Yes")]
+        no = [tok.encode(w, add_special_tokens=False)[0] for w in ("no", "No")]
+        msgs = [{"role": "user", "content": [{"type": "image", "image": image},
+                                             {"type": "text", "text": question}]}]
+        text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(text=[text], images=[image], return_tensors="pt").to(self.model.device)
+        t0 = time.time()
+        with torch.no_grad():
+            lg = self.model(**inputs).logits[0, -1].float()
+        self.last_latency = time.time() - t0
+        return torch.sigmoid(torch.logsumexp(lg[yes], 0) - torch.logsumexp(lg[no], 0)).item()
 
     def _ask(self, text_in, image, system=SYSTEM, max_new_tokens=160):
         import torch

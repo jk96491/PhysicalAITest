@@ -88,32 +88,77 @@ def extract_json(text: str) -> dict:
     return json.loads(m.group(0))
 
 
+# ----------------------------------------------------------------------------- evidence
+COLOUR_WORDS = {"red": ["red", "빨간", "빨강", "적색"], "yellow": ["yellow", "노란", "노랑", "황색"],
+                "blue": ["blue", "파란", "파랑", "청색"]}
+BLOCK_WORDS = ["점검", "고장", "제외", "막", "쓰지 마", "가지 마", "금지", "maintenance", "blocked",
+               "avoid", "skip", "do not", "don't", "broken", "closed"]
+CLEAR_WORDS = ["끝났", "끝남", "완료", "재개", "정상", "풀렸", "done", "finished", "over", "back",
+               "resumed", "cleared", "reopened"]
+_NUM = {"1": 1, "2": 2, "3": 3, "4": 4, "한": 1, "두": 2, "세": 3, "네": 4, "하나": 1, "둘": 2,
+        "셋": 3, "넷": 4, "one": 1, "two": 2, "three": 3, "four": 4}
+
+
+def clauses(text: str):
+    return [c.strip() for c in re.split(r"[,.;!?\n]|그리고|\band\b|\bbut\b|하고", text) if c.strip()]
+
+
+def colours_mentioned(text: str):
+    """Colours in order of first mention."""
+    t = text.lower()
+    hits = [(min(t.find(w) for w in ws if w in t), c) for c, ws in COLOUR_WORDS.items()
+            if any(w in t for w in ws)]
+    return [c for _, c in sorted(hits)]
+
+
+def first_priority(top: str):
+    """`top` gets 3, the others keep the default order."""
+    others = [c for c in DEFAULT_PRIORITY if c != top]
+    return {top: 3, others[0]: 2, others[1]: 1}
+
+
+def _mentions(clause: str, station: str):
+    return re.search(rf"(?<![A-Za-z]){station}(?![A-Za-z])", clause, re.I) is not None
+
+
+def text_exclusions(text: str):
+    """Stations a clause blocks, unless the same clause says the block is over."""
+    out = []
+    for cl in clauses(text):
+        low = cl.lower()
+        for s in STATIONS:
+            if _mentions(cl, s) and any(k in low for k in BLOCK_WORDS) \
+                    and not any(k in low for k in CLEAR_WORDS) and s not in out:
+                out.append(s)
+    return out
+
+
+def cleared_stations(text: str):
+    return [s for s in STATIONS for cl in clauses(text)
+            if _mentions(cl, s) and any(k in cl.lower() for k in CLEAR_WORDS)]
+
+
+def parse_count(text: str):
+    """'2개', '두 개', 'three parts', '하나만' -> int, else None."""
+    t = text.lower()
+    m = re.search(r"\b(\d|one|two|three|four)\s*(parts?|items?|pieces?)\b", t) or \
+        re.search(r"(\d|한|두|세|네)\s*개", t) or re.search(r"(하나|둘|셋|넷)\s*만", t)
+    return _NUM[m.group(1)] if m else None
+
+
 # ----------------------------------------------------------------------------- rules
 class RulePlanner:
     """Deterministic fallback: keyword parsing of the instruction (no vision)."""
 
-    COLOUR_WORDS = {"red": ["red", "빨간", "빨강", "적색"], "yellow": ["yellow", "노란", "노랑", "황색"],
-                    "blue": ["blue", "파란", "파랑", "청색"]}
+    COLOUR_WORDS = COLOUR_WORDS
 
     def plan(self, instruction: str, image=None) -> TaskSpec:
         t = instruction.lower()
-        raw = {"priority": dict(DEFAULT_PRIORITY), "exclude": []}
-        first = None
-        for c, words in self.COLOUR_WORDS.items():
-            if any(w in t for w in words):
-                pos = min(t.find(w) for w in words if w in t)
-                if first is None or pos < first[1]:
-                    first = (c, pos)
-        if first and any(k in t for k in ["first", "먼저", "우선", "부터"]):
-            others = [c for c in DEFAULT_PRIORITY if c != first[0]]
-            raw["priority"] = {first[0]: 3, others[0]: 2, others[1]: 1}
-        for s in STATIONS:
-            if re.search(rf"\b{s.lower()}\b|{s}\s*(스테이션|station|라인)", instruction, re.I) and \
-                    any(k in t for k in ["점검", "고장", "제외", "막", "maintenance", "blocked", "avoid", "skip"]):
-                raw["exclude"].append(s)
-        m = re.search(r"(\d)\s*(개|parts?)", t)
-        if m:
-            raw["max_parts"] = int(m.group(1))
+        raw = {"priority": dict(DEFAULT_PRIORITY), "exclude": text_exclusions(instruction)}
+        cols = colours_mentioned(instruction)
+        if cols and any(k in t for k in ["first", "먼저", "우선", "부터"]):
+            raw["priority"] = first_priority(cols[0])
+        raw["max_parts"] = parse_count(instruction)
         spec = validate(raw, "rules")
         spec.rationale = "keyword rules"
         return spec
